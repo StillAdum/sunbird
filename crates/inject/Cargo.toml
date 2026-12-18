@@ -7,7 +7,9 @@ version.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 brotli-decompressor = "5"
+flub                = { workspace = true }
 crc32fast           = { workspace = true }
+memchr              = { workspace = true }
 misstep             = { workspace = true }
 sha2                = { default-features = false, version = "0.11" }
 tar                 = { default-features = false, version = "0.4" }
