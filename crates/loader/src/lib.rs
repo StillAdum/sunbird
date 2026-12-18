@@ -422,33 +422,40 @@ mod windows {
 
    /// Brings back what Sunbird saved in homes Discord set aside. Loaders that
    /// predate `<root>-PhoenixData` recreated `<root>\phoenix\sunbird` on each
-   /// start, and Discord moved each one to `<data>.unmerged-<n>` on the next.
-   /// Copies only what `home` lacks, newest first, out of each one after
-   /// renaming it, so a folder that can't be marked restored is never copied
-   /// and a plugin removed later can't come back from it.
+   /// start, and Discord moved each one to `<data>.unmerged` or
+   /// `<data>.unmerged-<n>` on the next. Copies only what `home` lacks,
+   /// newest first, out of each one after renaming it, so a folder that can't
+   /// be marked restored is never copied and a plugin removed later can't come
+   /// back from it.
    pub fn restore_set_aside(home: &Path) {
       let Some(data) = home.parent() else { return };
       let (Some(parent), Some(name)) = (data.parent(), data.file_name()) else {
          return;
       };
       let mut prefix = name.to_os_string();
-      prefix.push(".unmerged-");
+      prefix.push(".unmerged");
       let (Some(prefix), Ok(entries)) = (prefix.to_str(), fs::read_dir(parent)) else {
          return;
       };
       let mut set_aside: Vec<_> = entries
          .flatten()
          .filter_map(|entry| {
-            let n: u32 = entry
-               .file_name()
-               .to_str()?
-               .strip_prefix(prefix)?
-               .parse()
-               .ok()?;
+            let file = entry.file_name();
+            let rest = file.to_str()?.strip_prefix(prefix)?;
+            let n = match rest {
+               "" => 0,
+               _ => rest.strip_prefix('-')?.parse::<u64>().ok()?.checked_add(1)?,
+            };
             Some((n, entry.path().join("sunbird")))
          })
          .filter(|(_, old)| old.is_dir())
          .collect();
+      if let Some(root) = name.to_str().and_then(|name| name.strip_suffix("-PhoenixData")) {
+         let old = parent.join(root).join("phoenix").join("sunbird");
+         if old.as_path() != home && old.is_dir() {
+            set_aside.push((u64::MAX, old));
+         }
+      }
       set_aside.sort_unstable_by_key(|(n, _)| Reverse(*n));
       for (_, old) in set_aside {
          let marked = old.with_file_name("sunbird.restored");
@@ -503,6 +510,14 @@ mod windows {
             fs::write(old.join("plugins.json"), n.to_string()).unwrap();
             fs::write(old.join("unclean-starts"), "3").unwrap();
          }
+         let first = root.join("DiscordCanary-PhoenixData.unmerged/sunbird");
+         fs::create_dir_all(first.join("plugins")).unwrap();
+         fs::write(first.join("plugins/first.wasm"), "set aside").unwrap();
+         fs::write(first.join("plugins.json"), "0").unwrap();
+         let before = root.join("DiscordCanary/phoenix/sunbird");
+         fs::create_dir_all(before.join("plugins")).unwrap();
+         fs::write(before.join("plugins/before.wasm"), "set aside").unwrap();
+         fs::write(before.join("plugins.json"), "old").unwrap();
          // A folder that can't be marked restored stays untouched.
          let unmarkable = root.join("DiscordCanary-PhoenixData.unmerged-3");
          fs::create_dir_all(unmarkable.join("sunbird/plugins")).unwrap();
@@ -516,12 +531,18 @@ mod windows {
          assert_eq!(read("plugins/kept.wasm").as_deref(), Some("live"));
          assert_eq!(read("plugins/older.wasm").as_deref(), Some("set aside"));
          assert_eq!(read("plugins/newer.wasm").as_deref(), Some("set aside"));
-         assert_eq!(read("plugins.json").as_deref(), Some("2"));
+         assert_eq!(read("plugins/first.wasm").as_deref(), Some("set aside"));
+         assert_eq!(read("plugins/before.wasm").as_deref(), Some("set aside"));
+         assert_eq!(read("plugins.json").as_deref(), Some("old"));
          assert_eq!(read("unclean-starts"), None);
          assert_eq!(read("plugins/removed.wasm"), None);
          assert!(unmarkable.join("sunbird").is_dir());
-         for n in [1, 2] {
-            let old = root.join(format!("DiscordCanary-PhoenixData.unmerged-{n}"));
+         for old in [
+            root.join("DiscordCanary-PhoenixData.unmerged"),
+            root.join("DiscordCanary-PhoenixData.unmerged-1"),
+            root.join("DiscordCanary-PhoenixData.unmerged-2"),
+            root.join("DiscordCanary/phoenix"),
+         ] {
             assert!(!old.join("sunbird").exists());
             assert!(old.join("sunbird.restored").is_dir());
          }
