@@ -8,6 +8,7 @@
 //! leaves nothing half-written.
 
 use std::{
+   collections::BTreeMap,
    fs::{
       self,
       File,
@@ -23,16 +24,25 @@ use std::{
       PathBuf,
    },
    sync::{
+      Arc,
       Mutex,
       PoisonError,
       atomic::{
          AtomicBool,
          AtomicU32,
+         AtomicU64,
          Ordering,
+      },
+      mpsc::{
+         RecvTimeoutError,
+         sync_channel,
       },
    },
    thread,
-   time::Duration,
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
 use misstep::ResultExt as _;
@@ -52,6 +62,7 @@ const ARCH: &str = if cfg!(target_arch = "aarch64") {
 /// Discord's own release channels, kept apart from Sunbird's.
 const CHANNELS: [&str; 4] = ["development", "canary", "ptb", "stable"];
 const CHUNK: u64 = 4 << 20;
+const WORKERS: usize = 4;
 const TRIES: u32 = 3;
 
 /// A build the picker offers.
@@ -196,57 +207,267 @@ pub fn replace(staged: &Path, app: &Path, aside: &Path) -> io::Result<()> {
 fn download(package: &Package, to: &Path, progress: &Progress) -> misstep::Result<()> {
    let mut file = BufWriter::new(File::create(to).context("creating the download")?);
    let mut hash = Sha256::new();
-   let mut chunk = Vec::new();
-   let mut done = 0;
-   let mut total = package.size;
    let label = format!("Downloading Discord {}: ", package.version);
-   while total.is_none_or(|total| done < total) {
-      let end = total.map_or(done + CHUNK, |total| total.min(done + CHUNK)) - 1;
-      let mut tries = 1;
-      let size = loop {
-         chunk.clear();
-         let got = crate::http::range(
-            &package.url,
-            done,
-            end,
-            Duration::from_secs(60),
-            &progress.cancel,
-            |bytes, size| {
-               chunk.extend_from_slice(bytes);
-               progress.downloading(&label, done + chunk.len() as u64, size);
-               Ok(())
-            },
-         );
-         match got {
-            Err(_) if tries < TRIES && !progress.canceled() => {
-               thread::sleep(Duration::from_secs(u64::from(tries) * 2));
-               tries += 1;
-            },
-            got => break got?,
-         }
-      };
-      // A pin's size is the one its hash was taken over.
-      if size == 0
-         || size > crate::distro::MAX_SIZE
-         || package.size.is_some_and(|want| want != size)
-      {
-         misstep::bail!("Discord's server says the package is {size} bytes");
-      }
-      total = Some(size);
-      let want = end.min(size - 1) + 1 - done;
+   let (first, total) = if let Some(size) = package.size {
+      (None, size)
+   } else {
+      let (chunk, size) = fetch_first(&package.url, progress, &label)?;
+      (Some(chunk), size)
+   };
+   // A pin's size is the one its hash was taken over.
+   if total == 0
+      || total > crate::distro::MAX_SIZE
+      || package.size.is_some_and(|want| want != total)
+   {
+      misstep::bail!("Discord's server says the package is {total} bytes");
+   }
+   let mut done = 0;
+   if let Some(chunk) = first {
+      let want = total.min(CHUNK);
       if chunk.len() as u64 != want {
-         misstep::bail!("Discord's server sent {} bytes at {done}", chunk.len());
+         misstep::bail!("Discord's server sent {} bytes at 0", chunk.len());
       }
       hash.update(&chunk);
       file.write_all(&chunk).context("writing the download")?;
-      done += want;
-      progress.downloading(&label, done, Some(size));
+      done = want;
+      progress.downloading(&label, done, Some(total));
+   }
+   if done < total {
+      fetch_ranges(
+         package,
+         total,
+         done,
+         &mut file,
+         &mut hash,
+         progress,
+         &label,
+      )?;
    }
    file.flush().context("writing the download")?;
    if !crate::distro::hex(&hash.finalize()).eq_ignore_ascii_case(&package.sha256) {
       misstep::bail!("Discord's package doesn't match its SHA-256");
    }
    Ok(())
+}
+
+fn fetch_first(url: &str, progress: &Progress, label: &str) -> misstep::Result<(Vec<u8>, u64)> {
+   let mut client = crate::http::Client::new(Duration::from_secs(60))?;
+   let mut tries = 1;
+   loop {
+      let mut chunk = Vec::new();
+      let got = client.range(
+         url,
+         0,
+         CHUNK - 1,
+         &progress.cancel,
+         |bytes, size| {
+            chunk.extend_from_slice(bytes);
+            if let Some(size) = size {
+               progress.downloading(label, chunk.len() as u64, Some(size));
+            }
+            Ok(())
+         },
+      );
+      match got {
+         Ok(size) => return Ok((chunk, size)),
+         Err(err) if crate::http::retryable(&err) && tries < TRIES => {
+            if !crate::http::sleep(Duration::from_secs(u64::from(tries) * 2), &progress.cancel) {
+               return Err(err);
+            }
+            tries += 1;
+         },
+         Err(err) => return Err(err),
+      }
+   }
+}
+
+#[expect(clippy::too_many_lines, reason = "range workers and ordered writes")]
+fn fetch_ranges(
+   package: &Package,
+   total: u64,
+   mut done: u64,
+   file: &mut BufWriter<File>,
+   hash: &mut Sha256,
+   progress: &Progress,
+   label: &str,
+) -> misstep::Result<()> {
+   let base = done;
+   let ranges = usize::try_from((total - base).div_ceil(CHUNK)).unwrap_or(usize::MAX);
+   let workers = WORKERS.min(ranges);
+   let stop = AtomicBool::new(false);
+   let received = AtomicU64::new(0);
+   let (job_tx, job_rx) = sync_channel::<(usize, u64)>(workers);
+   let job_rx = Arc::new(Mutex::new(job_rx));
+   let (res_tx, res_rx) = sync_channel(workers);
+   let url = package.url.as_str();
+   thread::scope(|scope| {
+      for _ in 0..workers {
+         let job_rx = Arc::clone(&job_rx);
+         let res_tx = res_tx.clone();
+         let stop = &stop;
+         let received = &received;
+         scope.spawn(move || {
+            let mut client = match crate::http::Client::new(Duration::from_secs(60)) {
+               Ok(client) => client,
+               Err(err) => {
+                  stop.store(true, Ordering::Relaxed);
+                  let _ = res_tx.send(Err(err));
+                  return;
+               },
+            };
+            loop {
+               let job = job_rx.lock().unwrap_or_else(PoisonError::into_inner).recv();
+               let Ok(job) = job else { return };
+               if stop.load(Ordering::Relaxed) {
+                  return;
+               }
+               let (index, start) = job;
+               let end = (start + CHUNK).min(total) - 1;
+               let got = fetch_range(
+                  &mut client,
+                  url,
+                  start,
+                  end,
+                  stop,
+                  progress,
+                  label,
+                  base,
+                  received,
+                  total,
+               );
+               let failed = got.is_err();
+               if failed {
+                  stop.store(true, Ordering::Relaxed);
+               }
+               if res_tx.send(got.map(|(bytes, _)| (index, bytes))).is_err() || failed {
+                  return;
+               }
+            }
+         });
+      }
+      drop(res_tx);
+
+      let mut next = 0usize;
+      let mut next_write = 0usize;
+      let mut pending: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+      let mut failure = None;
+      let mut canceled = false;
+      while next_write < ranges {
+         while next - next_write < WORKERS && next < ranges {
+            let start = base + next as u64 * CHUNK;
+            if job_tx.send((next, start)).is_err() {
+               break;
+            }
+            next += 1;
+         }
+         match res_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Ok((index, chunk))) => {
+               let start = base + index as u64 * CHUNK;
+               let want = (start + CHUNK).min(total) - start;
+               if chunk.len() as u64 != want {
+                  failure = Some(misstep::Report::msg(format!(
+                     "Discord's server sent {} bytes at {start}",
+                     chunk.len()
+                  )));
+                  break;
+               }
+               pending.insert(index, chunk);
+               while let Some(chunk) = pending.remove(&next_write) {
+                  hash.update(&chunk);
+                  if let Err(err) = file.write_all(&chunk).context("writing the download") {
+                     failure = Some(err.into());
+                     break;
+                  }
+                  done += chunk.len() as u64;
+                  next_write += 1;
+                  progress.downloading(label, done, Some(total));
+               }
+               if failure.is_some() {
+                  break;
+               }
+            },
+            Ok(Err(err)) => {
+               if progress.canceled() || crate::http::is_canceled(&err) {
+                  canceled = true;
+               } else {
+                  failure = Some(err);
+               }
+               break;
+            },
+            Err(RecvTimeoutError::Timeout) => {
+               if progress.canceled() {
+                  canceled = true;
+                  break;
+               }
+            },
+            Err(RecvTimeoutError::Disconnected) => {
+               failure = Some(misstep::Report::msg("the download stopped"));
+               break;
+            },
+         }
+      }
+      stop.store(true, Ordering::Relaxed);
+      drop(job_tx);
+      drop(res_rx);
+      if canceled {
+         misstep::bail!("canceled");
+      }
+      if let Some(err) = failure {
+         return Err(err);
+      }
+      Ok(())
+   })
+}
+
+#[expect(clippy::too_many_arguments, reason = "one range's retry and progress")]
+fn fetch_range(
+   client: &mut crate::http::Client,
+   url: &str,
+   start: u64,
+   end: u64,
+   cancel: &AtomicBool,
+   progress: &Progress,
+   label: &str,
+   base: u64,
+   received: &AtomicU64,
+   total: u64,
+) -> misstep::Result<(Vec<u8>, u64)> {
+   let mut tries = 1;
+   loop {
+      let mut chunk = Vec::new();
+      let mut shown = Instant::now();
+      let got = client.range(url, start, end, cancel, |bytes, _size| {
+         if !bytes.is_empty() {
+            chunk.extend_from_slice(bytes);
+            let got = received.fetch_add(bytes.len() as u64, Ordering::Relaxed)
+               + bytes.len() as u64;
+            let now = Instant::now();
+            if now.duration_since(shown) >= Duration::from_millis(100) {
+               shown = now;
+               let done = base + got.min(total - base);
+               progress.downloading(label, done, Some(total));
+            }
+         }
+         Ok(())
+      });
+      match got {
+         Ok(size) => return Ok((chunk, size)),
+         Err(err) => {
+            let attempt = chunk.len() as u64;
+            if attempt > 0 {
+               received.fetch_sub(attempt, Ordering::Relaxed);
+            }
+            if crate::http::retryable(&err) && tries < TRIES {
+               if !crate::http::sleep(Duration::from_secs(u64::from(tries) * 2), cancel) {
+                  return Err(err);
+               }
+               tries += 1;
+            } else {
+               return Err(err);
+            }
+         },
+      }
+   }
 }
 
 /// A reader that fails once the install is canceled, so unpacking stops too.
