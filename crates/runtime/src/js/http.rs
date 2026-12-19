@@ -131,7 +131,6 @@ pub fn start_fetch<'js>(
       headers,
       body,
       follow_redirects: false,
-      deadline: None,
    };
    in_background(ctx, plugin, move || {
       Settlement::Fetch(fetch::send_within(request, |url| permissions.fetch(url)))

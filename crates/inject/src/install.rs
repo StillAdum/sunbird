@@ -344,6 +344,11 @@ fn fetch_ranges(
       let mut shown = Instant::now();
       let mut published = 0;
       while next_write < ranges {
+         if progress.canceled() {
+            stop.store(true, Ordering::Relaxed);
+            canceled = true;
+            break;
+         }
          while next - next_write < WORKERS && next < ranges {
             let start = base + next as u64 * CHUNK;
             if job_tx.send((next, start)).is_err() {
@@ -388,9 +393,9 @@ fn fetch_ranges(
                if now.duration_since(shown) >= Duration::from_millis(100) {
                   shown = now;
                   let got = received.load(Ordering::Relaxed);
-                  let done = published.max(base + got.min(total - base));
-                  published = done;
-                  progress.downloading(label, done, Some(total));
+                  let downloaded = published.max(base + got.min(total - base));
+                  published = downloaded;
+                  progress.downloading(label, downloaded, Some(total));
                }
                if progress.canceled() {
                   canceled = true;

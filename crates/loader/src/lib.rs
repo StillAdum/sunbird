@@ -424,10 +424,8 @@ mod windows {
    ];
 
    /// Brings back what Sunbird saved in homes Discord set aside. A source is
-   /// renamed to `sunbird.restoring` before copying so an interrupted start can
-   /// resume it, then to `sunbird.restored` only after its files copy. Copies
-   /// only what `home` lacks, newest first, so a plugin removed later can't come
-   /// back from an older source.
+   /// claimed as `sunbird.restoring` so an interrupted start resumes it, and only
+   /// marked `sunbird.restored` once its files copy, so a failure retries.
    pub fn restore_set_aside(home: &Path) {
       let Some(data) = home.parent() else { return };
       let (Some(parent), Some(name)) = (data.parent(), data.file_name()) else {
@@ -460,9 +458,9 @@ mod windows {
          })
          .collect();
       if let Some(root) = name.to_str().and_then(|stem| stem.strip_suffix("-PhoenixData")) {
-         let old = parent.join(root).join("phoenix");
-         if let Some(old) = source(&old).filter(|old| old.as_path() != home) {
-            set_aside.push((u64::MAX, old));
+         let legacy = parent.join(root).join("phoenix");
+         if let Some(selected) = source(&legacy).filter(|path| path.as_path() != home) {
+            set_aside.push((u64::MAX, selected));
          }
       }
       set_aside.sort_unstable_by_key(|(n, _)| Reverse(*n));
@@ -505,7 +503,11 @@ mod windows {
    }
 
    fn copy_missing(from: &Path, to: &Path, created: &mut Vec<PathBuf>) -> io::Result<()> {
-      let Ok(meta) = fs::symlink_metadata(from) else { return Ok(()) };
+      let meta = match fs::symlink_metadata(from) {
+         Ok(meta) => meta,
+         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+         Err(err) => return Err(err),
+      };
       if meta.is_dir() {
          fs::create_dir_all(to)?;
          for entry in fs::read_dir(from)? {
@@ -513,7 +515,17 @@ mod windows {
             copy_missing(&entry.path(), &to.join(entry.file_name()), created)?;
          }
       } else if meta.is_file() && !to.exists() {
-         fs::copy(from, to)?;
+         // Publish through a temporary file so an interrupted copy leaves no
+         // partial file for a later resume to mistake for a finished one.
+         let temp = to.with_file_name(format!(
+            "{}.restoring",
+            to.file_name().and_then(|name| name.to_str()).unwrap_or("sunbird")
+         ));
+         fs::copy(from, &temp)?;
+         if let Err(err) = fs::rename(&temp, to) {
+            let _ = fs::remove_file(&temp);
+            return Err(err);
+         }
          created.push(to.to_owned());
       }
       Ok(())
@@ -637,7 +649,10 @@ mod windows {
          let data = root.join("DiscordCanary-PhoenixData");
          let home = data.join("sunbird");
          fs::create_dir_all(home.join("plugins")).unwrap();
-         let old = root.join("DiscordCanary-PhoenixData.unmerged-1/sunbird");
+         let target = root.join("target");
+         fs::create_dir_all(&target).unwrap();
+         fs::write(target.join("marker.txt"), "leaked").unwrap();
+         let old = root.join("DiscordCanary-PhoenixData.unmerged-1").join("sunbird");
          fs::create_dir_all(&old).unwrap();
          fs::write(old.join("plugins.json"), "linked").unwrap();
          let link = old.join("plugins");
@@ -647,12 +662,13 @@ mod windows {
                "mklink",
                "/J",
                link.to_str().unwrap(),
-               old.to_str().unwrap(),
+               target.to_str().unwrap(),
             ])
             .output();
-         if !linked.is_ok_and(|output| output.status.success()) {
-            return;
-         }
+         assert!(
+            linked.is_ok_and(|output| output.status.success()),
+            "could not create the test junction with mklink"
+         );
 
          super::restore_set_aside(&home);
 

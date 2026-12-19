@@ -984,6 +984,7 @@ mod windows {
          Err(err) if err.kind() == io::ErrorKind::NotFound => match legacy_conf_path(local, app) {
             Some(path) => match fs::read_to_string(&path) {
                Ok(conf) => conf,
+               Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
                // Saving would drop the file's other settings unseen.
                Err(err) if asked.is_some() => {
                   misstep::bail!("Sunbird couldn't read {}: {err}", path.display());
@@ -1650,16 +1651,18 @@ mod windows {
       }))
    }
 
-   /// Whether the loader this start has is the one for the Discord build a
-   /// staged package would swap in. A new build waits for its loader rather
-   /// than starting with the old one; offline, without a staged package, or
-   /// with updates off it starts as before.
+   /// Whether the loader this start has matches the Discord build a staged
+   /// package would swap in, so a new build never runs on the old loader.
    fn discord_compatible(home: &Path, app: &Path, state: &Prepared) -> bool {
       if crate::channel::root(app).is_some() {
          return true;
       }
-      let installed = crate::discord::client(app).and_then(|exe| crate::discord::version(&exe));
-      if crate::discord::effective(home, app) == installed {
+      if crate::discord::manual_staged(home) {
+         return true;
+      }
+      let installed_discord =
+         crate::discord::client(app).and_then(|exe| crate::discord::version(&exe));
+      if crate::discord::effective(home, app) == installed_discord {
          return true;
       }
       if !state.auto {
@@ -1670,10 +1673,10 @@ mod windows {
       let Ok(manifest) = crate::http::text(&origin.manifest, Duration::from_secs(10)) else {
          return true;
       };
-      let installed =
+      let installed_loader =
          fs::read_to_string(home.join("version.txt")).unwrap_or_default().trim().to_owned();
       match source_for(&origin, &manifest, state, home, app) {
-         Ok(Some(source)) => source.version == installed,
+         Ok(Some(source)) => source.version == installed_loader,
          Ok(None) | Err(_) => true,
       }
    }
@@ -1728,26 +1731,36 @@ mod windows {
          }
          if version.is_none() {
             tail.extend_from_slice(chunk);
-            if let Some(start) = tail.windows(VERSION.len()).position(|window| window == VERSION) {
+            while let Some(start) = tail.windows(VERSION.len()).position(|window| window == VERSION) {
                loader = true;
                let after = start + VERSION.len();
-               if let Some(end) = tail[after..].iter().position(|byte| *byte == b';') {
-                  let text = &tail[after..after + end];
-                  if !text.is_empty()
-                     && text
-                        .iter()
-                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
-                  {
-                     version = Some(String::from_utf8_lossy(text).into_owned());
-                  }
-                  tail.clear();
-               } else if tail.len() > MARKER_WINDOW {
-                  tail.clear();
-               } else {
-                  tail.drain(..start);
+               match tail[after..].iter().position(|byte| *byte == b';') {
+                  Some(end) => {
+                     let text = &tail[after..after + end];
+                     if !text.is_empty()
+                        && text.iter().all(|byte| {
+                           byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')
+                        })
+                     {
+                        version = Some(String::from_utf8_lossy(text).into_owned());
+                        break;
+                     }
+                     tail.drain(..after);
+                  },
+                  None if tail.len() - start <= MARKER_WINDOW => {
+                     tail.drain(..start);
+                     break;
+                  },
+                  None => {
+                     tail.drain(..after);
+                  },
                }
-            } else if tail.len() > VERSION.len() - 1 {
-               tail.drain(..tail.len() - (VERSION.len() - 1));
+            }
+            if version.is_none() && !tail.windows(VERSION.len()).any(|window| window == VERSION) {
+               let keep = VERSION.len() - 1;
+               if tail.len() > keep {
+                  tail.drain(..tail.len() - keep);
+               }
             }
          }
          at += read;
@@ -2062,26 +2075,39 @@ mod windows {
       KeptOld,
    }
 
-   /// Swaps the checked download in and records its version as one unit. The
-   /// new stamp is written beside `version.txt` first, the DLL swapped, then
-   /// the stamp moved over it, so a failed swap leaves the old DLL and stamp
-   /// and the fresh file for a retry.
+   /// Swaps the checked download in and records its version, clearing the stamp
+   /// first so an interrupted placement cannot pair the old version with the new DLL.
    fn place(dll: &Path, fresh: &Path, stamp: &Path, version: &str) -> misstep::Result<Placement> {
+      let previous = fs::read_to_string(stamp).ok();
+      if let Err(err) = fs::remove_file(stamp)
+         && err.kind() != io::ErrorKind::NotFound
+      {
+         return Err(err.into());
+      }
       let temp = stamp.with_file_name(format!("version.txt.{}.new", std::process::id()));
-      fs::write(&temp, version).context("writing the new version")?;
+      if let Err(err) = fs::write(&temp, version).context("writing the new version") {
+         let _ = fs::remove_file(&temp);
+         restore_stamp(stamp, previous.as_deref());
+         return Err(err.into());
+      }
       let mut old = dll.as_os_str().to_os_string();
       old.push(".old");
       let old = PathBuf::from(old);
       let _ = fs::remove_file(&old);
       let moved = dll.is_file();
-      if moved {
-         fs::rename(dll, &old).context("moving phoenix.dll aside")?;
+      if moved
+         && let Err(err) = fs::rename(dll, &old).context("moving phoenix.dll aside")
+      {
+         let _ = fs::remove_file(&temp);
+         restore_stamp(stamp, previous.as_deref());
+         return Err(err.into());
       }
       if let Err(err) = fs::rename(fresh, dll) {
          if moved {
             let _ = fs::rename(&old, dll);
          }
          let _ = fs::remove_file(&temp);
+         restore_stamp(stamp, previous.as_deref());
          if dll.is_file() {
             return Ok(Placement::KeptOld);
          }
@@ -2097,6 +2123,7 @@ mod windows {
             restored = fs::rename(&failed, fresh).is_ok();
          }
          let _ = fs::remove_file(&temp);
+         restore_stamp(stamp, previous.as_deref());
          if restored && dll.is_file() {
             return Ok(Placement::KeptOld);
          }
@@ -2104,6 +2131,17 @@ mod windows {
       }
       let _ = fs::remove_file(&old);
       Ok(Placement::Installed)
+   }
+
+   fn restore_stamp(stamp: &Path, previous: Option<&str>) {
+      match previous {
+         Some(text) => {
+            let _ = fs::write(stamp, text);
+         },
+         None => {
+            let _ = fs::remove_file(stamp);
+         },
+      }
    }
 
    /// `"loader": "<version>"` from `version.json`.
@@ -2290,6 +2328,24 @@ mod windows {
       }
 
       #[test]
+      fn reads_a_marker_whose_version_spans_the_next_chunk() {
+         let dir = std::env::temp_dir().join(format!("sunbird-marker2-{}", std::process::id()));
+         let _ = std::fs::remove_dir_all(&dir);
+         std::fs::create_dir_all(&dir).unwrap();
+         let path = dir.join("phoenix.dll");
+         let mut loader = vec![b'x'; 64 << 10];
+         loader[..2].copy_from_slice(b"MZ");
+         loader[(64 << 10) - 16..].copy_from_slice(b"phoenix-version:");
+         loader.extend_from_slice(b"2026.12.1-abc;");
+         std::fs::write(&path, &loader).unwrap();
+         assert_eq!(
+            super::loader_marker(&path).as_deref(),
+            Some("2026.12.1-abc")
+         );
+         std::fs::remove_dir_all(&dir).unwrap();
+      }
+
+      #[test]
       fn replaces_a_file_through_old() {
          let dir = std::env::temp_dir().join(format!("sunbird-replace-{}", std::process::id()));
          let _ = std::fs::remove_dir_all(&dir);
@@ -2322,7 +2378,6 @@ mod windows {
          super::place(&dll, &fresh, &stamp, "2").unwrap();
          assert_eq!(read(&dll), "new");
          assert_eq!(read(&stamp), "2");
-         // A failed swap keeps the DLL, its stamp, and the fresh file.
          let missing = dir.join("phoenix.dll.missing.new");
          assert_eq!(
             super::place(&dll, &missing, &stamp, "3").unwrap(),
@@ -2330,15 +2385,11 @@ mod windows {
          );
          assert_eq!(read(&dll), "new");
          assert_eq!(read(&stamp), "2");
-         // A stamp that can't be replaced keeps the DLL and the fresh file.
          std::fs::remove_file(&stamp).unwrap();
          std::fs::create_dir(&stamp).unwrap();
          std::fs::write(stamp.join("kept"), "").unwrap();
          std::fs::write(&fresh, "newer").unwrap();
-         assert_eq!(
-            super::place(&dll, &fresh, &stamp, "3").unwrap(),
-            super::Placement::KeptOld
-         );
+         assert!(super::place(&dll, &fresh, &stamp, "3").is_err());
          assert_eq!(read(&dll), "new");
          assert!(fresh.is_file());
          std::fs::remove_dir_all(&dir).unwrap();

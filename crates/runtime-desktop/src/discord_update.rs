@@ -85,9 +85,6 @@ const MANUAL: &str = "manual";
 const MANUAL_LABEL: &str = "manual.label";
 /// Under [`fetch::LIMIT`], which caps one response.
 const CHUNK: u64 = 4 << 20;
-/// Bounds one range so a canceled or failed download does not wait on a slow
-/// transfer's remaining body.
-const RANGE_DEADLINE: Duration = Duration::from_secs(60);
 const RETRIES: u32 = 3;
 const RETRY_WAIT: Duration = Duration::from_secs(2);
 
@@ -759,7 +756,6 @@ fn head_size(url: &str, label: &str) -> Result<u64, String> {
       headers:          Vec::new(),
       body:             None,
       follow_redirects: true,
-      deadline:         None,
    })
    .map_err(|err| format!("Checking {label}: {err}"))?;
    if !(200..300).contains(&response.status) {
@@ -995,10 +991,9 @@ fn fetch_package(distro: &Distro, to: &Path) -> Result<(), String> {
                   if stop.load(Ordering::Relaxed) || CANCEL.load(Ordering::Relaxed) {
                      return;
                   }
-                  match fetch::get_with_deadline(
+                  match fetch::get_with(
                      &distro.url,
                      vec![("Range".to_owned(), range.clone())],
-                     Some(RANGE_DEADLINE),
                   ) {
                      Err(err) if retryable(&err) && tries.next().is_some() => {
                         log::warn!("discord update: at {start}: {err}, retrying");

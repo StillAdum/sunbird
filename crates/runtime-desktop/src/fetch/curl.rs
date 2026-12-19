@@ -47,7 +47,6 @@ const CURLOPT_FOLLOWLOCATION: c_int = 52;
 const CURLOPT_MAXREDIRS: c_int = 68;
 const CURLOPT_NOSIGNAL: c_int = 99;
 const CURLOPT_CONNECTTIMEOUT_MS: c_int = 156;
-const CURLOPT_TIMEOUT_MS: c_int = 155;
 const CURLOPT_PROTOCOLS: c_int = 181;
 const CURLOPT_REDIR_PROTOCOLS: c_int = 182;
 const CURLOPT_WRITEFUNCTION: c_int = 20_011;
@@ -309,13 +308,6 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
       ),
       set_ptr(CURLOPT_HEADERDATA, (&raw mut sink).cast_const().cast()),
    ];
-   if let Some(deadline) = request.deadline {
-      let millis = u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX);
-      codes.push(set_long(
-         CURLOPT_TIMEOUT_MS,
-         c_long::try_from(millis).unwrap_or(c_long::MAX),
-      ));
-   }
    if is_head {
       codes.push(set_long(CURLOPT_NOBODY, 1));
    } else if !is_get {

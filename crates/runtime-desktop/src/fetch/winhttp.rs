@@ -7,7 +7,6 @@ use std::{
    ffi::c_void,
    io,
    ptr,
-   time::Instant,
 };
 
 use phoenix_runtime::fetch::{
@@ -256,9 +255,9 @@ fn connect(
       return Err(os_err(url, "WinHttpConnect"));
    }
    if pool.connects.len() >= MAX_CONNECTS
-      && let Some(key) = pool.connects.keys().next().cloned()
+      && let Some(evicted_key) = pool.connects.keys().next().cloned()
    {
-      pool.connects.remove(&key);
+      pool.connects.remove(&evicted_key);
    }
    pool.connects.insert(key.clone(), Handle(raw));
    Ok(raw)
@@ -484,16 +483,7 @@ fn send_request(
       .collect();
 
    let mut body = Vec::new();
-   let started = Instant::now();
    loop {
-      if let Some(deadline) = request.deadline
-         && started.elapsed() >= deadline
-      {
-         return Err(FetchError::Platform {
-            url: url.to_owned(),
-            message: format!("the response took over {} s", deadline.as_secs()),
-         });
-      }
       let mut available = 0u32;
       // SAFETY: `req.0` has a received response.
       if unsafe { WinHttpQueryDataAvailable(req.0, &raw mut available) } == 0 {

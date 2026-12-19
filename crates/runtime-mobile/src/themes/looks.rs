@@ -211,7 +211,6 @@ pub fn download(url: &str) -> Result<String, String> {
       headers:          Vec::new(),
       body:             None,
       follow_redirects: false,
-      deadline:         None,
    };
    let response = phoenix_runtime::fetch::send_within(request, |next| next.starts_with("https://"))
       .map_err(|err| format!("Downloading the theme: {err}"))?;
