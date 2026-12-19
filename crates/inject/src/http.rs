@@ -793,19 +793,19 @@ impl Client {
          let mut len = u32::try_from(size_of_val(&text)).unwrap_or(0);
          // SAFETY: `name` is NUL-terminated and `text` holds the `len` bytes the
          // query may write.
-         check(
-            unsafe {
-               WinHttpQueryHeaders(
-                  guard.request,
-                  QUERY_CUSTOM,
-                  name.as_ptr(),
-                  text.as_mut_ptr().cast(),
-                  &raw mut len,
-                  ptr::null_mut(),
-               )
-            },
-            "WinHttpQueryHeaders",
-         )?;
+         let found = unsafe {
+            WinHttpQueryHeaders(
+               guard.request,
+               QUERY_CUSTOM,
+               name.as_ptr(),
+               text.as_mut_ptr().cast(),
+               &raw mut len,
+               ptr::null_mut(),
+            )
+         };
+         if found == 0 {
+            return Err(invalid(format!("{url} sent no Content-Range")));
+         }
          let text = String::from_utf16_lossy(&text[..len as usize / 2]);
          Some(range_size(&text, from).ok_or_else(|| {
             invalid(format!("{url}: Content-Range {text}"))
@@ -894,6 +894,7 @@ mod tests {
    };
 
    use super::{
+      Client,
       Target,
       range_size,
    };
@@ -1026,6 +1027,36 @@ mod tests {
       assert_eq!(range_size("bytes 1-2/3", 0), None);
       assert_eq!(range_size("bytes 0-2/*", 0), None);
       assert_eq!(range_size("bytes */3", 0), None);
+   }
+
+   #[test]
+   fn a_range_without_content_range_is_not_retryable() {
+      let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+      let url = format!("http://{}/phoenix.dll", listener.local_addr().unwrap());
+      let server = thread::spawn(move || {
+         let (mut stream, _) = listener.accept().unwrap();
+         let mut head = Vec::new();
+         let mut buf = [0u8; 1024];
+         while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = stream.read(&mut buf).unwrap();
+            assert!(read > 0);
+            head.extend_from_slice(&buf[..read]);
+         }
+         stream
+            .write_all(
+               b"HTTP/1.1 206 Partial Content\r\n\
+                 Content-Length: 4\r\n\
+                 Connection: close\r\n\r\n\
+                 abcd",
+            )
+            .unwrap();
+      });
+      let mut client = Client::new(Duration::from_secs(5)).unwrap();
+      let cancel = AtomicBool::new(false);
+      let err = client.range(&url, 0, 3, &cancel, |_, _| Ok(())).unwrap_err();
+      assert!(!crate::http::retryable(&err));
+      assert!(err.to_string().contains("sent no Content-Range"));
+      server.join().unwrap();
    }
 
    #[test]

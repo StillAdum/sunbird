@@ -7,6 +7,7 @@ use std::{
    ffi::c_void,
    io,
    ptr,
+   time::Instant,
 };
 
 use phoenix_runtime::fetch::{
@@ -26,6 +27,8 @@ const WINHTTP_QUERY_RAW_HEADERS_CRLF: u32 = 22;
 const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
 const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
 const WINHTTP_OPTION_REDIRECT_POLICY_NEVER: u32 = 0;
+const WINHTTP_OPTION_DISABLE_FEATURE: u32 = 63;
+const WINHTTP_DISABLE_COOKIES: u32 = 0x0000_0001;
 const WINHTTP_OPTION_IPV6_FAST_FALLBACK: u32 = 140;
 const INTERNET_SCHEME_HTTP: i32 = 1;
 const INTERNET_SCHEME_HTTPS: i32 = 2;
@@ -196,6 +199,8 @@ struct Pool {
    session:  Handle,
 }
 
+const MAX_CONNECTS: usize = 16;
+
 thread_local! {
    static POOL: RefCell<Option<Pool>> = const { RefCell::new(None) };
 }
@@ -249,6 +254,11 @@ fn connect(
    let raw = unsafe { WinHttpConnect(pool.session.0, host.as_ptr(), port, 0) };
    if raw.is_null() {
       return Err(os_err(url, "WinHttpConnect"));
+   }
+   if pool.connects.len() >= MAX_CONNECTS
+      && let Some(key) = pool.connects.keys().next().cloned()
+   {
+      pool.connects.remove(&key);
    }
    pool.connects.insert(key.clone(), Handle(raw));
    Ok(raw)
@@ -352,6 +362,19 @@ fn send_request(
    });
    if req.0.is_null() {
       return Err(os_err(url, "WinHttpOpenRequest"));
+   }
+   let disable = WINHTTP_DISABLE_COOKIES;
+   // SAFETY: `req.0` is a live request handle and `disable` is a DWORD.
+   if unsafe {
+      WinHttpSetOption(
+         req.0,
+         WINHTTP_OPTION_DISABLE_FEATURE,
+         (&raw const disable).cast(),
+         4,
+      )
+   } == 0
+   {
+      return Err(os_err(url, "WinHttpSetOption"));
    }
    if !request.follow_redirects {
       let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
@@ -461,7 +484,16 @@ fn send_request(
       .collect();
 
    let mut body = Vec::new();
+   let started = Instant::now();
    loop {
+      if let Some(deadline) = request.deadline
+         && started.elapsed() >= deadline
+      {
+         return Err(FetchError::Platform {
+            url: url.to_owned(),
+            message: format!("the response took over {} s", deadline.as_secs()),
+         });
+      }
       let mut available = 0u32;
       // SAFETY: `req.0` has a received response.
       if unsafe { WinHttpQueryDataAvailable(req.0, &raw mut available) } == 0 {

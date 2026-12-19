@@ -36,10 +36,10 @@ pub fn root(build: &Path) -> Option<&Path> {
       .filter(|root| root.join("Update.exe").is_file())
 }
 
-/// Phoenix's data folder for `build`, the parent of Sunbird's home. Builds
-/// from 2.0.101652 on keep it in `<root>-PhoenixData`, set aside as
-/// `<root>-PhoenixData.unmerged-<n>` when a `sunbird` folder is already
-/// there, and older ones in `<root>\phoenix`.
+/// Phoenix's data folder for `build`, the parent of Sunbird's home. A build
+/// from 2.0.101652 on keeps it in `<root>-PhoenixData`; an older one uses it
+/// only when Discord already made it, else `<root>\phoenix`. Discord sets a
+/// `sunbird` folder already there aside as `<root>-PhoenixData.unmerged-<n>`.
 pub fn data_dir(build: &Path) -> Option<PathBuf> {
    let root = root(build)?;
    let mut name = root.file_name()?.to_os_string();

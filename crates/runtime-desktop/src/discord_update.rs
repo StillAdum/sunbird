@@ -26,12 +26,12 @@ use std::{
       PathBuf,
    },
    sync::{
+      Arc,
       Mutex,
       MutexGuard,
       PoisonError,
       atomic::{
          AtomicBool,
-         AtomicUsize,
          Ordering,
       },
       mpsc::{
@@ -85,6 +85,9 @@ const MANUAL: &str = "manual";
 const MANUAL_LABEL: &str = "manual.label";
 /// Under [`fetch::LIMIT`], which caps one response.
 const CHUNK: u64 = 4 << 20;
+/// Bounds one range so a canceled or failed download does not wait on a slow
+/// transfer's remaining body.
+const RANGE_DEADLINE: Duration = Duration::from_secs(60);
 const RETRIES: u32 = 3;
 const RETRY_WAIT: Duration = Duration::from_secs(2);
 
@@ -756,6 +759,7 @@ fn head_size(url: &str, label: &str) -> Result<u64, String> {
       headers:          Vec::new(),
       body:             None,
       follow_redirects: true,
+      deadline:         None,
    })
    .map_err(|err| format!("Checking {label}: {err}"))?;
    if !(200..300).contains(&response.status) {
@@ -963,25 +967,24 @@ fn fetch_package(distro: &Distro, to: &Path) -> Result<(), String> {
    let ranges = usize::try_from(distro.size.div_ceil(CHUNK))
       .map_err(|_| "Discord's package has too many chunks".to_owned())?;
    let workers = WORKERS.min(ranges);
-   let next = AtomicUsize::new(0);
    let stop = AtomicBool::new(false);
    let mut file = BufWriter::new(File::create(to).map_err(|err| err.to_string())?);
    let mut hash = Sha256::new();
    let started = Instant::now();
    let result = thread::scope(|scope| {
+      let (job_tx, job_rx) = sync_channel::<usize>(workers);
+      let job_rx = Arc::new(Mutex::new(job_rx));
       let (tx, rx) = sync_channel(workers);
       for _ in 0..workers {
          let tx = tx.clone();
-         let next = &next;
+         let job_rx = Arc::clone(&job_rx);
          let stop = &stop;
          scope.spawn(move || {
             loop {
+               let job = job_rx.lock().unwrap_or_else(PoisonError::into_inner).recv();
+               let Ok(index) = job else { return };
                if stop.load(Ordering::Relaxed) || CANCEL.load(Ordering::Relaxed) {
-                  break;
-               }
-               let index = next.fetch_add(1, Ordering::Relaxed);
-               if index >= ranges {
-                  break;
+                  return;
                }
                let start = index as u64 * CHUNK;
                let end = (start + CHUNK).min(distro.size) - 1;
@@ -992,8 +995,11 @@ fn fetch_package(distro: &Distro, to: &Path) -> Result<(), String> {
                   if stop.load(Ordering::Relaxed) || CANCEL.load(Ordering::Relaxed) {
                      return;
                   }
-                  match fetch::get_with(&distro.url, vec![("Range".to_owned(), range.clone())])
-                  {
+                  match fetch::get_with_deadline(
+                     &distro.url,
+                     vec![("Range".to_owned(), range.clone())],
+                     Some(RANGE_DEADLINE),
+                  ) {
                      Err(err) if retryable(&err) && tries.next().is_some() => {
                         log::warn!("discord update: at {start}: {err}, retrying");
                         if !wait_cancel(RETRY_WAIT, stop) {
@@ -1025,6 +1031,7 @@ fn fetch_package(distro: &Distro, to: &Path) -> Result<(), String> {
          });
       }
       drop(tx);
+      let mut next = 0usize;
       let mut pending = BTreeMap::new();
       let mut next_write = 0usize;
       let mut done = 0u64;
@@ -1036,6 +1043,12 @@ fn fetch_package(distro: &Distro, to: &Path) -> Result<(), String> {
          if CANCEL.load(Ordering::Relaxed) {
             stop.store(true, Ordering::Relaxed);
             break Err("canceled".to_owned());
+         }
+         while next - next_write < WORKERS && next < ranges {
+            if job_tx.send(next).is_err() {
+               break;
+            }
+            next += 1;
          }
          match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(Ok((index, chunk))) => {

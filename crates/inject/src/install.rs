@@ -285,7 +285,7 @@ fn fetch_first(url: &str, progress: &Progress, label: &str) -> misstep::Result<(
 fn fetch_ranges(
    package: &Package,
    total: u64,
-   mut done: u64,
+   done: u64,
    file: &mut BufWriter<File>,
    hash: &mut Sha256,
    progress: &Progress,
@@ -323,23 +323,12 @@ fn fetch_ranges(
                }
                let (index, start) = job;
                let end = (start + CHUNK).min(total) - 1;
-               let got = fetch_range(
-                  &mut client,
-                  url,
-                  start,
-                  end,
-                  stop,
-                  progress,
-                  label,
-                  base,
-                  received,
-                  total,
-               );
+               let got = fetch_range(&mut client, url, start, end, stop, received, total);
                let failed = got.is_err();
                if failed {
                   stop.store(true, Ordering::Relaxed);
                }
-               if res_tx.send(got.map(|(bytes, _)| (index, bytes))).is_err() || failed {
+               if res_tx.send(got.map(|bytes| (index, bytes))).is_err() || failed {
                   return;
                }
             }
@@ -352,6 +341,8 @@ fn fetch_ranges(
       let mut pending: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
       let mut failure = None;
       let mut canceled = false;
+      let mut shown = Instant::now();
+      let mut published = 0;
       while next_write < ranges {
          while next - next_write < WORKERS && next < ranges {
             let start = base + next as u64 * CHUNK;
@@ -378,9 +369,7 @@ fn fetch_ranges(
                      failure = Some(err.into());
                      break;
                   }
-                  done += chunk.len() as u64;
                   next_write += 1;
-                  progress.downloading(label, done, Some(total));
                }
                if failure.is_some() {
                   break;
@@ -395,6 +384,14 @@ fn fetch_ranges(
                break;
             },
             Err(RecvTimeoutError::Timeout) => {
+               let now = Instant::now();
+               if now.duration_since(shown) >= Duration::from_millis(100) {
+                  shown = now;
+                  let got = received.load(Ordering::Relaxed);
+                  let done = published.max(base + got.min(total - base));
+                  published = done;
+                  progress.downloading(label, done, Some(total));
+               }
                if progress.canceled() {
                   canceled = true;
                   break;
@@ -415,43 +412,39 @@ fn fetch_ranges(
       if let Some(err) = failure {
          return Err(err);
       }
+      progress.downloading(label, total, Some(total));
       Ok(())
    })
 }
 
-#[expect(clippy::too_many_arguments, reason = "one range's retry and progress")]
 fn fetch_range(
    client: &mut crate::http::Client,
    url: &str,
    start: u64,
    end: u64,
    cancel: &AtomicBool,
-   progress: &Progress,
-   label: &str,
-   base: u64,
    received: &AtomicU64,
    total: u64,
-) -> misstep::Result<(Vec<u8>, u64)> {
+) -> misstep::Result<Vec<u8>> {
    let mut tries = 1;
    loop {
       let mut chunk = Vec::new();
-      let mut shown = Instant::now();
-      let got = client.range(url, start, end, cancel, |bytes, _size| {
+      let got = client.range(url, start, end, cancel, |bytes, size| {
+         if let Some(size) = size
+            && size != total
+         {
+            return Err(misstep::Report::msg(format!(
+               "Discord's server says the package is {size} bytes"
+            )));
+         }
          if !bytes.is_empty() {
             chunk.extend_from_slice(bytes);
-            let got = received.fetch_add(bytes.len() as u64, Ordering::Relaxed)
-               + bytes.len() as u64;
-            let now = Instant::now();
-            if now.duration_since(shown) >= Duration::from_millis(100) {
-               shown = now;
-               let done = base + got.min(total - base);
-               progress.downloading(label, done, Some(total));
-            }
+            received.fetch_add(bytes.len() as u64, Ordering::Relaxed);
          }
          Ok(())
       });
       match got {
-         Ok(size) => return Ok((chunk, size)),
+         Ok(_) => return Ok(chunk),
          Err(err) => {
             let attempt = chunk.len() as u64;
             if attempt > 0 {
@@ -545,5 +538,38 @@ mod tests {
          &url.replace("discordapp.net", "example.com"),
          &hash
       )));
+   }
+
+   #[test]
+   fn a_range_checks_the_total_it_reports() {
+      let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+      let url = format!("http://{}/full.distro", listener.local_addr().unwrap());
+      let server = thread::spawn(move || {
+         let (mut stream, _) = listener.accept().unwrap();
+         let mut head = Vec::new();
+         let mut buf = [0u8; 1024];
+         while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = stream.read(&mut buf).unwrap();
+            assert!(read > 0);
+            head.extend_from_slice(&buf[..read]);
+         }
+         stream
+            .write_all(
+               b"HTTP/1.1 206 Partial Content\r\n\
+                 Content-Range: bytes 0-3/8\r\n\
+                 Content-Length: 4\r\n\
+                 Connection: close\r\n\r\n\
+                 abcd",
+            )
+            .unwrap();
+      });
+      let mut client = crate::http::Client::new(Duration::from_secs(5)).unwrap();
+      let received = AtomicU64::new(0);
+      let err = fetch_range(&mut client, &url, 0, 3, &AtomicBool::new(false), &received, 4)
+         .unwrap_err();
+      assert!(!crate::http::retryable(&err));
+      assert!(err.to_string().contains("says the package is 8 bytes"));
+      assert_eq!(received.load(Ordering::Relaxed), 0);
+      server.join().unwrap();
    }
 }

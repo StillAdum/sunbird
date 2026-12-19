@@ -1875,6 +1875,7 @@ impl<T: Send> http::HostWithStore<T> for HasSelf<Guest> {
          headers: request.headers,
          body:    request.body,
          follow_redirects: false,
+         deadline: None,
       };
       let sent = off_thread(&plugin, move || {
          crate::fetch::send_within(fetch, |url| permissions.fetch(url))

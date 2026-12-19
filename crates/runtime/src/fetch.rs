@@ -1,6 +1,8 @@
 //! HTTP through the platform's own stack, so requests follow the system's
 //! certificates, proxy and VPN, and phoenix ships no TLS code.
 
+use std::time::Duration;
+
 /// Loaders run 11 to 25 MB, so anything far larger is a wrong URL.
 pub const LIMIT: usize = 64 << 20;
 pub const TIMEOUT_MS: i32 = 15_000;
@@ -30,6 +32,9 @@ pub struct Request {
    pub body:             Option<Vec<u8>>,
    /// When false, a 3xx comes back as the response with its `Location` header.
    pub follow_redirects: bool,
+   /// A whole-request limit for transfers that must not outlive a download's
+   /// cancellation, on top of each platform's per-operation timeouts.
+   pub deadline:         Option<Duration>,
 }
 
 pub struct Response {
@@ -46,12 +51,22 @@ pub fn get(url: &str) -> Result<Vec<u8>, FetchError> {
 
 /// [`get`] with request headers.
 pub fn get_with(url: &str, headers: Vec<(String, String)>) -> Result<Vec<u8>, FetchError> {
+   get_with_deadline(url, headers, None)
+}
+
+/// [`get_with`] with a whole-request limit.
+pub fn get_with_deadline(
+   url: &str,
+   headers: Vec<(String, String)>,
+   deadline: Option<Duration>,
+) -> Result<Vec<u8>, FetchError> {
    let response = send(&Request {
       url: url.to_owned(),
       method: "GET".to_owned(),
       headers,
       body: None,
       follow_redirects: true,
+      deadline,
    })?;
    if !(200..300).contains(&response.status) {
       return Err(FetchError::Status {

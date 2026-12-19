@@ -610,7 +610,7 @@ mod windows {
             },
             1 => 0,
             _ => {
-               let Some(picked) = pick(&found, &default_app(local), None) else {
+               let Some(picked) = pick(&found, &default_app(local)) else {
                   return Ok(None);
                };
                picked
@@ -714,21 +714,15 @@ mod windows {
 
    /// Asks which of several Discord installs to start, by index. `None` when
    /// the user cancels. Without the task dialog it takes `default`, the
-   /// official installer's, when found, else the first, and says so. The
-   /// install of `supported`, the channel's pinned build, is marked.
-   fn pick(apps: &[PathBuf], default: &Path, supported: Option<&str>) -> Option<usize> {
+   /// official installer's, when found, else the first, and says so.
+   fn pick(apps: &[PathBuf], default: &Path) -> Option<usize> {
       let labels: Vec<String> = apps
          .iter()
          .map(|app| {
             let version = crate::discord::phoenix(app)
                .and_then(|exe| crate::discord::version(&exe))
                .unwrap_or_else(|| "of an unknown version".to_owned());
-            let note = if supported == Some(version.as_str()) {
-               " (supported)"
-            } else {
-               ""
-            };
-            format!("Discord {version}{note}\n{}", app.display())
+            format!("Discord {version}\n{}", app.display())
          })
          .collect();
       let picked = command_links(
@@ -973,13 +967,31 @@ mod windows {
          .join("launcher.conf")
    }
 
+   /// The `launcher.conf` a channel install used before it moved to
+   /// `<root>-PhoenixData`, when that is not the home read now.
+   fn legacy_conf_path(local: &Path, app: &Path) -> Option<PathBuf> {
+      let root = crate::channel::root(app)?;
+      let path = root.join("phoenix").join("sunbird").join("launcher.conf");
+      (path != conf_path(local, app)).then_some(path)
+   }
+
    /// The channel to update from: the one asked for, saved first so
    /// Sunbird's settings and later starts follow it, or the saved one.
    fn channel(local: &Path, app: &Path, asked: Option<Channel>) -> misstep::Result<Channel> {
       let path = conf_path(local, app);
       let conf = match fs::read_to_string(&path) {
          Ok(conf) => conf,
-         Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+         Err(err) if err.kind() == io::ErrorKind::NotFound => match legacy_conf_path(local, app) {
+            Some(path) => match fs::read_to_string(&path) {
+               Ok(conf) => conf,
+               // Saving would drop the file's other settings unseen.
+               Err(err) if asked.is_some() => {
+                  misstep::bail!("Sunbird couldn't read {}: {err}", path.display());
+               },
+               Err(_) => String::new(),
+            },
+            None => String::new(),
+         },
          // Saving would drop the file's other settings unseen.
          Err(err) if asked.is_some() => {
             misstep::bail!("Sunbird couldn't read {}: {err}", path.display());
@@ -1069,22 +1081,26 @@ mod windows {
       } else {
          home.join("sunbird.exe")
       };
+      let mut state = None;
       let mut refresh = None;
       let dll = if let Some(path) = &explicit {
          PathBuf::from(path)
       } else {
-         let state = prepare(&local, &home, &app, asked)?;
-         if state.dll.is_file() && !state.switching {
-            let dll = state.dll.clone();
-            if state.auto {
-               refresh = Some(state);
+         let prepared = prepare(&local, &home, &app, asked)?;
+         if prepared.dll.is_file() && !prepared.switching {
+            let dll = prepared.dll.clone();
+            if prepared.auto {
+               refresh = Some(prepared);
+            } else {
+               state = Some(prepared);
             }
             dll
          } else {
-            match bootstrap(&home, &app, &state, self_updated)? {
-               Some(dll) => dll,
-               None => return Ok(()),
-            }
+            let Some(dll) = bootstrap(&home, &app, &prepared, self_updated)? else {
+               return Ok(());
+            };
+            state = Some(prepared);
+            dll
          }
       };
       let dll = dll
@@ -1134,7 +1150,10 @@ mod windows {
          }
       }
 
-      if let Err(err) = crate::discord::apply(&home, &app) {
+      let policy = refresh.as_ref().or(state.as_ref());
+      if policy.is_none_or(|state| discord_compatible(&home, &app, state))
+         && let Err(err) = crate::discord::apply(&home, &app)
+      {
          alert(&format!("{err:#}"));
       }
       // An update may have renamed the executable.
@@ -1144,8 +1163,10 @@ mod windows {
          "Sunbird couldn't start Discord. If an antivirus blocked it, allow Sunbird and open it \
           again.",
       )?;
-      if let Some(state) = refresh {
-         let _ = refresh_background(&home, &app, &state);
+      if let Some(state) = refresh
+         && let Err(err) = refresh_background(&home, &app, &state)
+      {
+         eprintln!("Sunbird couldn't check for updates: {}", describe(&err));
       }
       Ok(())
    }
@@ -1459,14 +1480,19 @@ mod windows {
       }
       let dll = home.join("phoenix.dll");
       let stamp = home.join("version.txt");
-      apply_staged(home, &dll, &stamp, channel);
+      let auto = auto_update(local, app);
       let installed = fs::read_to_string(&stamp).unwrap_or_default().trim().to_owned();
       // A missing stamp names no channel, so the DLL beside it is replaced.
+      let switching = installed.is_empty() || Channel::of_version(&installed) != channel;
+      if auto || !dll.is_file() || switching {
+         apply_staged(home, &dll, &stamp, channel);
+      }
+      let installed = fs::read_to_string(&stamp).unwrap_or_default().trim().to_owned();
       let switching = installed.is_empty() || Channel::of_version(&installed) != channel;
       Ok(Prepared {
          dll,
          launcher,
-         auto: auto_update(local, app),
+         auto,
          switching,
          installed,
          channel,
@@ -1475,19 +1501,19 @@ mod windows {
 
    fn apply_staged(home: &Path, dll: &Path, stamp: &Path, channel: Channel) {
       let staged = home.join("phoenix.dll.new");
-      let wanted = home.join("version.new");
-      let version = fs::read_to_string(&wanted).unwrap_or_default();
-      let version = version.trim();
-      if staged.is_file()
-         && !version.is_empty()
-         && Channel::of_version(version) == channel
-         && place(dll, &staged, stamp, version).is_ok()
-      {
-         let _ = fs::remove_file(&wanted);
+      let _ = fs::remove_file(home.join("version.new"));
+      if !staged.is_file() {
          return;
       }
-      let _ = fs::remove_file(&staged);
-      let _ = fs::remove_file(&wanted);
+      let Some(version) = loader_marker(&staged) else {
+         let _ = fs::remove_file(&staged);
+         return;
+      };
+      if Channel::of_version(&version) != channel {
+         let _ = fs::remove_file(&staged);
+         return;
+      }
+      let _ = place(dll, &staged, stamp, &version);
    }
 
    fn bootstrap(
@@ -1539,13 +1565,13 @@ mod windows {
    ) -> misstep::Result<bool> {
       let manifest = crate::http::text(&origin.manifest, Duration::from_secs(10))?;
       // A failed self-update never stops Discord from starting with this
-      // launcher.
-      if state.auto
-         && !self_updated
-         && let Some(expected) = listed_crc(&manifest, LAUNCHER_ASSET)
-         && self_update(&origin.launcher, &state.launcher, expected).unwrap_or(false)
-      {
-         return Ok(true);
+      // launcher. A canceled one stops the refresh before the DLL download.
+      if state.auto && !self_updated && let Some(expected) = listed_crc(&manifest, LAUNCHER_ASSET) {
+         match self_update(&origin.launcher, &state.launcher, expected) {
+            Ok(true) => return Ok(true),
+            Err(err) if crate::http::is_canceled(&err) => return Err(err),
+            Ok(false) | Err(_) => {},
+         }
       }
       if let Some(source) = source_for(origin, &manifest, state, home, app)? {
          update(&source, home, &state.dll)?;
@@ -1573,8 +1599,9 @@ mod windows {
       let manifest = crate::http::text(&origin.manifest, Duration::from_secs(10))?;
       if state.auto
          && let Some(expected) = listed_crc(&manifest, LAUNCHER_ASSET)
+         && let Err(err) = launcher_update(&origin.launcher, &state.launcher, expected)
       {
-         let _ = launcher_update(&origin.launcher, &state.launcher, expected);
+         eprintln!("Sunbird couldn't update its launcher: {}", describe(&err));
       }
       if let Some(source) = source_for(origin, &manifest, state, home, app)? {
          stage_loader(&source, home, &state.dll)?;
@@ -1623,6 +1650,34 @@ mod windows {
       }))
    }
 
+   /// Whether the loader this start has is the one for the Discord build a
+   /// staged package would swap in. A new build waits for its loader rather
+   /// than starting with the old one; offline, without a staged package, or
+   /// with updates off it starts as before.
+   fn discord_compatible(home: &Path, app: &Path, state: &Prepared) -> bool {
+      if crate::channel::root(app).is_some() {
+         return true;
+      }
+      let installed = crate::discord::client(app).and_then(|exe| crate::discord::version(&exe));
+      if crate::discord::effective(home, app) == installed {
+         return true;
+      }
+      if !state.auto {
+         return true;
+      }
+      let Ok(root) = site() else { return true };
+      let origin = Origin::site(&root, state.channel);
+      let Ok(manifest) = crate::http::text(&origin.manifest, Duration::from_secs(10)) else {
+         return true;
+      };
+      let installed =
+         fs::read_to_string(home.join("version.txt")).unwrap_or_default().trim().to_owned();
+      match source_for(&origin, &manifest, state, home, app) {
+         Ok(Some(source)) => source.version == installed,
+         Ok(None) | Err(_) => true,
+      }
+   }
+
    /// The Discord build `site`'s newest loader is released with, when
    /// `build`, the one this start runs, is older. Sunbird downloads that build
    /// in the background (`runtime-desktop/src/discord_update.rs`), and the
@@ -1640,17 +1695,21 @@ mod windows {
       mz:      bool,
       crc:     u32,
       loader:  bool,
+      version: Option<String>,
       fetches: bool,
    }
 
    fn scan(path: &Path) -> io::Result<Scan> {
       const VERSION: &[u8] = b"phoenix-version:";
       const FETCHES: &[u8] = b"sunbird-fetches-discord;";
+      const MARKER_WINDOW: usize = 256;
       let mut file = fs::File::open(path)?;
       let mut hasher = crc32fast::Hasher::new();
       let mut buf = vec![0u8; 64 << 10];
-      let mut window = Vec::with_capacity(buf.len() + VERSION.len().max(FETCHES.len()));
+      let mut window = Vec::with_capacity(buf.len() + FETCHES.len());
+      let mut tail = Vec::with_capacity(buf.len() + MARKER_WINDOW);
       let (mut mz, mut loader, mut fetches, mut at) = (false, false, false, 0usize);
+      let mut version = None;
       loop {
          let read = file.read(&mut buf)?;
          if read == 0 {
@@ -1662,11 +1721,34 @@ mod windows {
          }
          hasher.update(chunk);
          window.extend_from_slice(chunk);
-         loader |= window.windows(VERSION.len()).any(|window| window == VERSION);
          fetches |= window.windows(FETCHES.len()).any(|window| window == FETCHES);
-         let keep = VERSION.len().max(FETCHES.len()) - 1;
+         let keep = FETCHES.len() - 1;
          if window.len() > keep {
             window.drain(..window.len() - keep);
+         }
+         if version.is_none() {
+            tail.extend_from_slice(chunk);
+            if let Some(start) = tail.windows(VERSION.len()).position(|window| window == VERSION) {
+               loader = true;
+               let after = start + VERSION.len();
+               if let Some(end) = tail[after..].iter().position(|byte| *byte == b';') {
+                  let text = &tail[after..after + end];
+                  if !text.is_empty()
+                     && text
+                        .iter()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+                  {
+                     version = Some(String::from_utf8_lossy(text).into_owned());
+                  }
+                  tail.clear();
+               } else if tail.len() > MARKER_WINDOW {
+                  tail.clear();
+               } else {
+                  tail.drain(..start);
+               }
+            } else if tail.len() > VERSION.len() - 1 {
+               tail.drain(..tail.len() - (VERSION.len() - 1));
+            }
          }
          at += read;
       }
@@ -1674,8 +1756,18 @@ mod windows {
          mz,
          crc: hasher.finalize(),
          loader,
+         version,
          fetches,
       })
+   }
+
+   /// The `phoenix-version:` marker's version in `path`, when it is a PE
+   /// image carrying a well-formed one.
+   fn loader_marker(path: &Path) -> Option<String> {
+      scan(path)
+         .ok()
+         .filter(|scan| scan.mz && scan.loader)
+         .and_then(|scan| scan.version)
    }
 
    /// Whether `path` is a PE image with CRC-32 `expected`.
@@ -1686,6 +1778,7 @@ mod windows {
    /// Whether `path` is a loader: a PE image with CRC-32 `expected`, carrying
    /// the version marker every loader is built with
    /// (`crates/runtime/src/update.rs`).
+   #[cfg(test)]
    fn is_loader(path: &Path, expected: u32) -> bool {
       scan(path).is_ok_and(|scan| scan.mz && scan.crc == expected && scan.loader)
    }
@@ -1816,9 +1909,13 @@ mod windows {
    }
 
    /// Whether `launcher.conf`, which Sunbird's settings write into its home
-   /// (`crates/runtime-desktop/src/config.rs`), leaves updates on.
+   /// (`crates/runtime-desktop/src/config.rs`), leaves updates on. A channel
+   /// install that moved homes still reads the settings it saved before.
    fn auto_update(local: &Path, app: &Path) -> bool {
-      fs::read_to_string(conf_path(local, app)).map_or(true, |text| auto_update_in(&text))
+      let text = fs::read_to_string(conf_path(local, app)).ok().or_else(|| {
+         legacy_conf_path(local, app).and_then(|path| fs::read_to_string(path).ok())
+      });
+      text.is_none_or(|text| auto_update_in(&text))
    }
 
    fn auto_update_in(conf: &str) -> bool {
@@ -1901,67 +1998,112 @@ mod windows {
       }
       // Per process, so a second launch mid-download writes its own file.
       let fresh = home.join(format!("phoenix.dll.{}.new", std::process::id()));
-      if let Err(err) = download(&source.url, &fresh, "Downloading phoenix.dll", 3) {
+      let tries = if dll.is_file() { 1 } else { 3 };
+      if let Err(err) = download(&source.url, &fresh, "Downloading phoenix.dll", tries) {
          let _ = fs::remove_file(&fresh);
          return Err(err);
       }
       // A captive portal, a wrong deploy or a cut-off transfer still writes
       // its body here, and Discord then can't load it and shows the access
       // gate with no error.
-      if !is_loader(&fresh, source.crc) {
+      if let Err(err) = checked_loader(&fresh, source) {
          let _ = fs::remove_file(&fresh);
-         misstep::bail!("the downloaded phoenix.dll doesn't match the one version.json lists");
+         return Err(err);
       }
-      place(dll, &fresh, &stamp, version)
+      match place(dll, &fresh, &stamp, version) {
+         Ok(Placement::Installed) => Ok(()),
+         Ok(Placement::KeptOld) => {
+            let _ = fs::remove_file(&fresh);
+            Ok(())
+         },
+         Err(err) => {
+            let _ = fs::remove_file(&fresh);
+            Err(err)
+         },
+      }
    }
 
    fn stage_loader(source: &Source<'_>, home: &Path, dll: &Path) -> misstep::Result<()> {
       let version = source.version;
       let stamp = home.join("version.txt");
       let staged = home.join("phoenix.dll.new");
-      let wanted = home.join("version.new");
+      let _ = fs::remove_file(home.join("version.new"));
       if dll.is_file() && fs::read_to_string(&stamp).is_ok_and(|have| have.trim() == version) {
          let _ = fs::remove_file(&staged);
-         let _ = fs::remove_file(&wanted);
          return Ok(());
       }
       let fresh = home.join(format!("phoenix.dll.{}.new", std::process::id()));
       let result = fetch(&source.url, &fresh, &AtomicBool::new(false), 3, None).and_then(|()| {
-         if !is_loader(&fresh, source.crc) {
-            misstep::bail!("the downloaded phoenix.dll doesn't match the one version.json lists");
-         }
-         fs::write(&wanted, version)?;
+         checked_loader(&fresh, source)?;
          Ok(fs::rename(&fresh, &staged)?)
       });
       if result.is_err() {
          let _ = fs::remove_file(&fresh);
-         let _ = fs::remove_file(&wanted);
       }
       result
    }
 
-   /// Swaps the checked download in and records its version. `update` trusts
-   /// `version.txt`, so the old one goes before the swap: a start that finds
-   /// no stamp downloads again, while a stamp left beside a DLL it was not
-   /// written for would pass for that DLL's version.
-   fn place(dll: &Path, fresh: &Path, stamp: &Path, version: &str) -> misstep::Result<()> {
-      if let Err(err) = fs::remove_file(stamp)
-         && err.kind() != io::ErrorKind::NotFound
+   /// Checks a downloaded loader against `version.json`'s CRC and the version
+   /// marker the file carries itself.
+   fn checked_loader(path: &Path, source: &Source<'_>) -> misstep::Result<()> {
+      let scan = scan(path).context("reading the downloaded phoenix.dll")?;
+      if !scan.mz
+         || scan.crc != source.crc
+         || scan.version.as_deref() != Some(source.version)
       {
-         let _ = fs::remove_file(fresh);
+         misstep::bail!("the downloaded phoenix.dll doesn't match the one version.json lists");
+      }
+      Ok(())
+   }
+
+   #[derive(Debug, PartialEq, Eq)]
+   enum Placement {
+      Installed,
+      KeptOld,
+   }
+
+   /// Swaps the checked download in and records its version as one unit. The
+   /// new stamp is written beside `version.txt` first, the DLL swapped, then
+   /// the stamp moved over it, so a failed swap leaves the old DLL and stamp
+   /// and the fresh file for a retry.
+   fn place(dll: &Path, fresh: &Path, stamp: &Path, version: &str) -> misstep::Result<Placement> {
+      let temp = stamp.with_file_name(format!("version.txt.{}.new", std::process::id()));
+      fs::write(&temp, version).context("writing the new version")?;
+      let mut old = dll.as_os_str().to_os_string();
+      old.push(".old");
+      let old = PathBuf::from(old);
+      let _ = fs::remove_file(&old);
+      let moved = dll.is_file();
+      if moved {
+         fs::rename(dll, &old).context("moving phoenix.dll aside")?;
+      }
+      if let Err(err) = fs::rename(fresh, dll) {
+         if moved {
+            let _ = fs::rename(&old, dll);
+         }
+         let _ = fs::remove_file(&temp);
+         if dll.is_file() {
+            return Ok(Placement::KeptOld);
+         }
          return Err(err.into());
       }
-      if let Err(install) = replace(dll, fresh) {
-         // A failed swap must not leave Sunbird without a DLL: the one moved
-         // aside went back into place, and this launch carries on with it.
-         let _ = fs::remove_file(fresh);
-         if dll.is_file() {
-            return Ok(());
+      if let Err(err) = fs::rename(&temp, stamp) {
+         let failed = dll.with_file_name(format!("phoenix.dll.{}.failed", std::process::id()));
+         let mut restored = fs::rename(dll, &failed).is_ok();
+         if restored && moved {
+            restored = fs::rename(&old, dll).is_ok();
          }
-         misstep::bail!("installing phoenix.dll failed: {install}");
+         if restored {
+            restored = fs::rename(&failed, fresh).is_ok();
+         }
+         let _ = fs::remove_file(&temp);
+         if restored && dll.is_file() {
+            return Ok(Placement::KeptOld);
+         }
+         return Err(err.into());
       }
-      fs::write(stamp, version)?;
-      Ok(())
+      let _ = fs::remove_file(&old);
+      Ok(Placement::Installed)
    }
 
    /// `"loader": "<version>"` from `version.json`.
@@ -2130,6 +2272,24 @@ mod windows {
       }
 
       #[test]
+      fn reads_a_version_marker_across_chunks() {
+         let dir = std::env::temp_dir().join(format!("sunbird-marker-{}", std::process::id()));
+         let _ = std::fs::remove_dir_all(&dir);
+         std::fs::create_dir_all(&dir).unwrap();
+         let path = dir.join("phoenix.dll");
+         let mut loader = vec![b'x'; 64 << 10];
+         loader[..2].copy_from_slice(b"MZ");
+         loader[(64 << 10) - 11..].copy_from_slice(b"phoenix-ver");
+         loader.extend_from_slice(b"sion:2026.12.1-abc;");
+         std::fs::write(&path, &loader).unwrap();
+         assert_eq!(
+            super::loader_marker(&path).as_deref(),
+            Some("2026.12.1-abc")
+         );
+         std::fs::remove_dir_all(&dir).unwrap();
+      }
+
+      #[test]
       fn replaces_a_file_through_old() {
          let dir = std::env::temp_dir().join(format!("sunbird-replace-{}", std::process::id()));
          let _ = std::fs::remove_dir_all(&dir);
@@ -2162,17 +2322,25 @@ mod windows {
          super::place(&dll, &fresh, &stamp, "2").unwrap();
          assert_eq!(read(&dll), "new");
          assert_eq!(read(&stamp), "2");
-         // A failed swap keeps the DLL and drops its stamp.
-         super::place(&dll, &fresh, &stamp, "3").unwrap();
+         // A failed swap keeps the DLL, its stamp, and the fresh file.
+         let missing = dir.join("phoenix.dll.missing.new");
+         assert_eq!(
+            super::place(&dll, &missing, &stamp, "3").unwrap(),
+            super::Placement::KeptOld
+         );
          assert_eq!(read(&dll), "new");
-         assert!(!stamp.exists());
-         // A stamp that can't be cleared stops the swap.
+         assert_eq!(read(&stamp), "2");
+         // A stamp that can't be replaced keeps the DLL and the fresh file.
+         std::fs::remove_file(&stamp).unwrap();
          std::fs::create_dir(&stamp).unwrap();
          std::fs::write(stamp.join("kept"), "").unwrap();
          std::fs::write(&fresh, "newer").unwrap();
-         assert!(super::place(&dll, &fresh, &stamp, "3").is_err());
+         assert_eq!(
+            super::place(&dll, &fresh, &stamp, "3").unwrap(),
+            super::Placement::KeptOld
+         );
          assert_eq!(read(&dll), "new");
-         assert!(!fresh.exists());
+         assert!(fresh.is_file());
          std::fs::remove_dir_all(&dir).unwrap();
       }
 
