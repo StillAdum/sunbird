@@ -71,7 +71,14 @@ type RowFn = unsafe extern "C" fn(
 ) -> *mut c_void;
 type LabelFn = unsafe extern "C" fn(*mut Label, u8, usize, *const c_void, usize) -> *mut Label;
 
-type MessagesFn = unsafe extern "C" fn(*const c_void, *const c_void) -> *mut u64;
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Messages {
+   list:  *mut u64,
+   owner: *const c_void,
+}
+
+type MessagesFn = unsafe fn(*mut c_void, u32, u32) -> Messages;
 
 /// How many entries [`TOLD`] and [`NATIVE`] hold before they start over, which
 /// costs a layout or a label until the next one.
@@ -208,23 +215,24 @@ fn change(with: impl FnOnce(&mut Vec<Fold>)) {
    crate::accessories::invalidate_discord_windows();
 }
 
-unsafe extern "C" fn messages(entity: *const c_void, app: *const c_void) -> *mut u64 {
+unsafe fn messages(store: *mut c_void, key: u32, index: u32) -> Messages {
    // SAFETY: forwards Discord's arguments.
-   let messages = unsafe { (MESSAGES.wait())(entity, app) };
+   let messages = unsafe { (MESSAGES.wait())(store, key, index) };
    let changes = CHANGES.load(Ordering::Acquire);
    if changes > 0
+      && !messages.list.is_null()
       && let Some(found) = FOUND.get()
       && TOLD.with_borrow_mut(|told| {
          if told.len() >= MAX_KEPT {
             told.clear();
          }
-         told.insert(messages.addr(), changes)
+         told.insert(messages.list.addr(), changes)
       }) != Some(changes)
    {
       // SAFETY: Discord's own messages, whose revision the locator read off
       // this call, and which only this thread touches.
       unsafe {
-         let revision = messages.byte_add(found.revision);
+         let revision = messages.list.byte_add(found.revision);
          revision.write_unaligned(revision.read_unaligned().wrapping_add(1));
       }
    }
