@@ -59,6 +59,7 @@ members  = [
   "read-all",
   "reverse-image-search",
   "scroll-speed-fix",
+  "secret-messages",
   "send-and-forget",
   "send-timestamps",
   "server-list-indicators",
