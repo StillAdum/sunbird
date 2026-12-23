@@ -71,6 +71,9 @@ type RowFn = unsafe extern "C" fn(
 ) -> *mut c_void;
 type LabelFn = unsafe extern "C" fn(*mut Label, u8, usize, *const c_void, usize) -> *mut Label;
 
+/// Two-register return (`RAX:RDX` on x86-64). Builds through 101321 return
+/// only `list` in `RAX`; 101652+ returns `Option<&dyn Any>` as `(list, vtable)`
+/// in `RAX:RDX`, with a null `list` for `None`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Messages {
@@ -78,7 +81,11 @@ struct Messages {
    owner: *const c_void,
 }
 
-type MessagesFn = unsafe fn(*mut c_void, u32, u32) -> Messages;
+/// Forwarded as three register-sized words with the Rust ABI so 2-argument
+/// builds keep all 64 bits of their second pointer argument intact while
+/// 3-argument builds (`store`, `key`, `index`) keep all three arguments and
+/// the `RAX:RDX` return pair intact on Windows and Linux x86-64.
+type MessagesFn = unsafe fn(usize, usize, usize) -> Messages;
 
 /// How many entries [`TOLD`] and [`NATIVE`] hold before they start over, which
 /// costs a layout or a label until the next one.
@@ -215,9 +222,9 @@ fn change(with: impl FnOnce(&mut Vec<Fold>)) {
    crate::accessories::invalidate_discord_windows();
 }
 
-unsafe fn messages(store: *mut c_void, key: u32, index: u32) -> Messages {
+unsafe fn messages(arg0: usize, arg1: usize, arg2: usize) -> Messages {
    // SAFETY: forwards Discord's arguments.
-   let messages = unsafe { (MESSAGES.wait())(store, key, index) };
+   let messages = unsafe { (MESSAGES.wait())(arg0, arg1, arg2) };
    let changes = CHANGES.load(Ordering::Acquire);
    if changes > 0
       && !messages.list.is_null()
