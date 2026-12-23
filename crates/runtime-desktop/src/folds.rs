@@ -73,19 +73,25 @@ type LabelFn = unsafe extern "C" fn(*mut Label, u8, usize, *const c_void, usize)
 
 /// Two-register return (`RAX:RDX` on x86-64). Builds through 101321 return
 /// only `list` in `RAX`; 101652+ returns `Option<&dyn Any>` as `(list, vtable)`
-/// in `RAX:RDX`, with a null `list` for `None`.
+/// in `RAX:RDX`, with a null `list` for `None`. `owner` stays `MaybeUninit`
+/// because single-pointer builds and `None` returns leave `RDX` unspecified.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Messages {
    list:  *mut u64,
-   owner: *const c_void,
+   owner: std::mem::MaybeUninit<*const c_void>,
 }
 
-/// Forwarded as three register-sized words with the Rust ABI so 2-argument
-/// builds keep all 64 bits of their second pointer argument intact while
-/// 3-argument builds (`store`, `key`, `index`) keep all three arguments and
-/// the `RAX:RDX` return pair intact on Windows and Linux x86-64.
-type MessagesFn = unsafe fn(usize, usize, usize) -> Messages;
+/// Forwarded as three register-sized `MaybeUninit<usize>` words with the Rust
+/// ABI so 2-argument builds keep all 64 bits of their second pointer argument
+/// intact (with an unspecified third register) while 3-argument builds
+/// (`store`, `key`, `index`) keep all three arguments and the `RAX:RDX` return
+/// pair intact on Windows and Linux x86-64.
+type MessagesFn = unsafe fn(
+   std::mem::MaybeUninit<usize>,
+   std::mem::MaybeUninit<usize>,
+   std::mem::MaybeUninit<usize>,
+) -> Messages;
 
 /// How many entries [`TOLD`] and [`NATIVE`] hold before they start over, which
 /// costs a layout or a label until the next one.
@@ -222,7 +228,11 @@ fn change(with: impl FnOnce(&mut Vec<Fold>)) {
    crate::accessories::invalidate_discord_windows();
 }
 
-unsafe fn messages(arg0: usize, arg1: usize, arg2: usize) -> Messages {
+unsafe fn messages(
+   arg0: std::mem::MaybeUninit<usize>,
+   arg1: std::mem::MaybeUninit<usize>,
+   arg2: std::mem::MaybeUninit<usize>,
+) -> Messages {
    // SAFETY: forwards Discord's arguments.
    let messages = unsafe { (MESSAGES.wait())(arg0, arg1, arg2) };
    let changes = CHANGES.load(Ordering::Acquire);
