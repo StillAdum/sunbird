@@ -42,14 +42,11 @@ pub fn replace(dest: &Path, fresh: &Path, version: Option<&str>) -> io::Result<(
       false
    };
    let moved = dest.is_file();
-   if moved {
-      let _ = fs::remove_file(old);
-      if let Err(err) = fs::rename(dest, old) {
-         if saved {
-            let _ = fs::rename(&backup, &stamp);
-         }
-         return Err(err);
+   if moved && let Err(err) = fs::rename(dest, old) {
+      if saved {
+         let _ = fs::rename(&backup, &stamp);
       }
+      return Err(err);
    }
    let result = fs::rename(fresh, dest).and_then(|()| {
       if version.is_some()
@@ -61,7 +58,8 @@ pub fn replace(dest: &Path, fresh: &Path, version: Option<&str>) -> io::Result<(
       Ok(())
    });
    if let Err(err) = result {
-      if moved && fs::rename(old, dest).is_ok() && saved {
+      let restored = old.is_file() && !dest.try_exists()? && fs::rename(old, dest).is_ok();
+      if restored && saved {
          let _ = fs::rename(&backup, &stamp);
       }
       if version.is_some() {
